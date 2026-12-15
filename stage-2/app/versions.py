@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Union
 
 ECOSYSTEMS = frozenset(("plain", "wren", "heron", "crane"))
@@ -49,14 +50,28 @@ CranePart = tuple[tuple[tuple[int, ...], int], ...]
 
 
 def _cmp_crane_part(a: CranePart, b: CranePart) -> int:
+    if a == b:
+        return 0
     la = len(a)
     lb = len(b)
-    n = la if la >= lb else lb
-    for i in range(n):
-        ai = a[i] if i < la else _CRANE_EMPTY_PAIR
-        bi = b[i] if i < lb else _CRANE_EMPTY_PAIR
+    if la == lb:
+        return -1 if a < b else 1
+    m = la if la < lb else lb
+    for i in range(m):
+        ai = a[i]
+        bi = b[i]
         if ai != bi:
             return -1 if ai < bi else 1
+    if la < lb:
+        for i in range(m, lb):
+            bi = b[i]
+            if _CRANE_EMPTY_PAIR != bi:
+                return -1 if _CRANE_EMPTY_PAIR < bi else 1
+    else:
+        for i in range(m, la):
+            ai = a[i]
+            if ai != _CRANE_EMPTY_PAIR:
+                return -1 if ai < _CRANE_EMPTY_PAIR else 1
     return 0
 
 
@@ -75,9 +90,23 @@ class CraneVersionKey:
         return _cmp_crane_part(self.revision, other.revision)
 
     def __lt__(self, other: object) -> bool:
-        if not isinstance(other, CraneVersionKey):
+        if type(other) is not CraneVersionKey:
             return NotImplemented
-        return self._cmp(other) < 0
+        if self.epoch != other.epoch:
+            return self.epoch < other.epoch
+        su = self.upstream
+        ou = other.upstream
+        if su != ou:
+            if len(su) == len(ou):
+                return su < ou
+            return _cmp_crane_part(su, ou) < 0
+        sr = self.revision
+        or_ = other.revision
+        if sr != or_:
+            if len(sr) == len(or_):
+                return sr < or_
+            return _cmp_crane_part(sr, or_) < 0
+        return False
 
     def __le__(self, other: object) -> bool:
         if not isinstance(other, CraneVersionKey):
@@ -130,14 +159,8 @@ def _parse_crane_part(part: str) -> CranePart:
     return tuple(pairs)
 
 
-def parse_version(ecosystem: str, version: str) -> VersionKey:
-    """Parse and validate a version string in the given ecosystem.
-
-    Raises ValueError if invalid.
-    """
-    if type(version) is not str or len(version) == 0 or len(version) > 64:
-        raise ValueError("version must be a non-empty string of at most 64 characters")
-
+@lru_cache(maxsize=8192)
+def _parse_version_cached(ecosystem: str, version: str) -> VersionKey:
     if ecosystem == "plain":
         m = _PLAIN_RE.fullmatch(version)
         if not m:
@@ -213,6 +236,18 @@ def parse_version(ecosystem: str, version: str) -> VersionKey:
         return CraneVersionKey(epoch=epoch, upstream=upstream, revision=revision)
 
     raise ValueError(f"unknown ecosystem: {ecosystem}")
+
+
+def parse_version(ecosystem: str, version: str) -> VersionKey:
+    """Parse and validate a version string in the given ecosystem.
+
+    Raises ValueError if invalid.
+    """
+    if type(version) is not str or len(version) == 0 or len(version) > 64:
+        raise ValueError("version must be a non-empty string of at most 64 characters")
+    if type(ecosystem) is not str:
+        raise ValueError(f"unknown ecosystem: {ecosystem}")
+    return _parse_version_cached(ecosystem, version)
 
 
 def version_canon_str(key: VersionKey) -> str:

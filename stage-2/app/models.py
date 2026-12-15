@@ -154,10 +154,10 @@ class Advisory:
     likelihood: int
     published_day: int
     exploited_day: Optional[int] = None
+    pkg_key: PackageKey = field(init=False)
 
-    @property
-    def pkg_key(self) -> PackageKey:
-        return (self.ecosystem, self.package)
+    def __post_init__(self) -> None:
+        self.pkg_key = (self.ecosystem, self.package)
 
     def matches(self, v: VersionKey) -> bool:
         for r in self.ranges:

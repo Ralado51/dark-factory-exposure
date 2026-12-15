@@ -430,7 +430,96 @@ def test_beats_s2_baseline_across_scenarios() -> None:
         assert opt["max_plan_ms"] < 500.0, f"Plan too slow on {name}: {opt['max_plan_ms']}ms"
 
 
+def test_minimal_jump_avoids_unnecessary_tip_version() -> None:
+    """When an older clean release covers all exposed deployments in 1 slot, do not jump to a newer rc/tip."""
+    deps = {
+        f"d{i}": Deployment(f"d{i}", "t1", 3, [0], frozenset([0]), {("wren", "lib"): "1.2.0"}, 0)
+        for i in range(6)
+    }
+    rels = {
+        ("wren", "lib"): {
+            parse_version("wren", v): Release.create("wren", "lib", v, 0)
+            for v in ("1.2.0", "1.3.0", "1.4.0", "2.0.0-rc.1")
+        }
+    }
+    advs = {
+        "A1": Advisory("A1", "wren", "lib", [VersionRange.from_raw("wren", "1.0.0", "1.3.0")], 75, 100, 0),
+    }
+    exps = {(f"d{i}", "A1"): Exposure(f"d{i}", "A1", 0, 30) for i in range(6)}
+
+    ups = plan_optimized_s2(0, 1, deps, rels, advs, exps, {})
+    verify_plan_invariants_s2(0, 1, ups, deps, rels, advs, exps, {})
+    assert len(ups) == 6
+    assert all(u["version"] == "1.3.0" for u in ups), f"Expected minimal jump 1.3.0, got {ups}"
+
+
+def test_hot_package_high_release_count_bounded_latency() -> None:
+    """Verify bounded latency (<= 500ms) and strict Rule 3/4 compliance on hot-package volume shapes."""
+    ecos = ["plain", "wren", "wren", "heron", "crane"]
+    fmt = {
+        "plain": lambda i: f"1.{i}.0",
+        "wren": lambda i: f"1.{i}.0",
+        "heron": lambda i: f"1.{i}",
+        "crane": lambda i: f"1.{i}-1",
+    }
+
+    for hot_rels in (60, 100, 250, 590):
+        rng = random.Random(5)
+        deps: dict[str, Deployment] = {}
+        for i in range(300):
+            wins = sorted(rng.sample(range(7), rng.randint(2, 7)))
+            deps[f"d{i:03d}"] = Deployment(
+                f"d{i:03d}", f"t{i % 20}", 1 + (i % 5), wins, frozenset(wins), {}, 1
+            )
+        pk = [(ecos[j], f"hot{j}") for j in range(5)]
+        rels: dict[PackageKey, dict[VersionKey, Release]] = {}
+        for e, name in pk:
+            rm: dict[VersionKey, Release] = {}
+            for i in range(hot_rels):
+                r = Release.create(e, name, fmt[e](i), 0)
+                rm[r.version_key] = r
+            rels[(e, name)] = rm
+
+        advs: dict[str, Advisory] = {}
+        for k in range(600):
+            e, name = pk[k % 5]
+            ranges = []
+            for q in range(10):
+                lo = (k * 7 + q * 3 * max(1, hot_rels // 30)) % (hot_rels - 5)
+                ranges.append(
+                    VersionRange.from_raw(e, fmt[e](lo), fmt[e](lo + max(1, hot_rels // 60)))
+                )
+            advs[f"A{k:03d}"] = Advisory(
+                f"A{k:03d}", e, name, ranges, [20, 50, 75, 95][k % 4], rng.randint(0, 1000), 0
+            )
+
+        exps: dict[tuple[str, str], Exposure] = {}
+        for dep in deps.values():
+            for e, name in pk:
+                v = fmt[e](rng.randint(0, min(hot_rels - 1, 40)))
+                dep.packages[(e, name)] = v
+                vk = parse_version(e, v)
+                for aid, adv in advs.items():
+                    if adv.pkg_key == (e, name) and adv.matches(vk):
+                        exps[(dep.deployment_id, aid)] = Exposure(
+                            dep.deployment_id, aid, 1, 1 + sla_days(adv.severity)
+                        )
+
+        max_ms = 0.0
+        for day, slots in [(2, 5), (3, 20), (4, 100), (5, 1000)]:
+            t0 = time.perf_counter()
+            ups = plan_optimized_s2(day, slots, deps, rels, advs, exps, {})
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            max_ms = max(max_ms, dt_ms)
+            verify_plan_invariants_s2(day, slots, ups, deps, rels, advs, exps, {})
+
+        print(f"hot_rels={hot_rels:3d} | exps={len(exps):5d} | max_plan={max_ms:5.1f}ms")
+        assert max_ms < 500.0, f"Plan exceeded 500ms on hot_rels={hot_rels}: {max_ms:.1f}ms"
+
+
 if __name__ == "__main__":
     test_shared_slot_bundling_beats_baseline()
+    test_minimal_jump_avoids_unnecessary_tip_version()
+    test_hot_package_high_release_count_bounded_latency()
     test_beats_s2_baseline_across_scenarios()
     print("\nAll Stage-2 planner tests passed!")
