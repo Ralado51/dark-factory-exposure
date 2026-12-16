@@ -1205,3 +1205,296 @@ def test_token_rotation_keeps_idempotency_keys(env) -> None:
         body={"package": "libz", "version": "1.0.0", "day": 1},
     )
     assert st == 201 and r1_rep == r1
+
+
+@pytest.mark.parametrize("eco", ["plain", "wren", "heron", "crane"])
+def test_plan_requirement_on_unrun_package_all_ecosystems(tmp_path: Path, eco: str) -> None:
+    """Upgrading to a release that requires a package not run by the deployment is forbidden (Rule 3) and must never hang."""
+    app, engine = create_app(db_path=str(tmp_path / f"unrun_{eco}.db"))
+    try:
+        client = ASGIClient(app)
+        st, _, _ = client.request(
+            "POST", "/_test/reset",
+            body={
+                "teams": [{"team_id": "t1", "token": "tok-t1"}],
+                "deployments": [
+                    {"deployment_id": "d1", "team_id": "t1", "criticality": 3, "windows": [0, 1, 2, 3, 4, 5, 6]},
+                ],
+                "feed_token": "tok-feed",
+                "scanner_token": "tok-scan",
+                "ops_token": "tok-ops",
+            },
+        )
+        assert st == 204
+
+        eco_field = {} if eco == "plain" else {"ecosystem": eco}
+        for i, (pkg, ver, reqs) in enumerate([
+            ("libz", "1.0.0", []),
+            ("libz", "2.0.0", []),
+            ("app", "1.0.0", []),
+            ("app", "2.0.0", [{"package": "libz", "range": {"introduced": "1.0.0", "fixed": None}}]),
+        ]):
+            st, b, _ = client.request(
+                "POST", "/releases", token="tok-feed", idem_key=f"r-{eco}-{i}",
+                body={"package": pkg, "version": ver, "day": 0, "requires": reqs, **eco_field},
+            )
+            assert st == 201, b
+
+        st, b, _ = client.request(
+            "POST", "/advisories", token="tok-feed", idem_key=f"a-{eco}",
+            body={
+                "advisory_id": "A1", "package": "app",
+                "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                "severity": 90, "likelihood": 100, "day": 0, **eco_field,
+            },
+        )
+        assert st == 201, b
+
+        st, b, _ = client.request(
+            "POST", "/deployments/d1/scans", token="tok-scan", idem_key=f"s-{eco}",
+            body={"day": 1, "packages": [{"package": "app", "version": "1.0.0", **eco_field}]},
+        )
+        assert st == 200, b
+
+        for day_i, slots in [(2, 0), (3, 1), (4, 5)]:
+            st, b, _ = client.request(
+                "POST", "/plans", token="tok-ops", idem_key=f"p-{eco}-{day_i}",
+                body={"day": day_i, "slots": slots},
+            )
+            assert st == 201, b
+            assert b["plan"]["upgrades"] == []
+    finally:
+        engine.storage.close()
+
+
+def test_plan_randomized_partial_subset_rule3_rule4_invariants() -> None:
+    """Randomized partial-package-run scenarios with yanks, freezes, windows, and mixed ecosystems satisfy Rules 3 & 4."""
+    import random
+    from app.models import Caller
+
+    def vt(s: str) -> tuple[int, ...]:
+        return tuple(int(x) for x in s.split("."))
+
+    def inr(v: tuple[int, ...], rg: dict[str, Any]) -> bool:
+        lo, hi = rg["introduced"], rg["fixed"]
+        return (lo is None or v >= vt(lo)) and (hi is None or v < vt(hi))
+
+    def closure_ok(releases_map, run_map, ups_map) -> bool:
+        post = dict(run_map)
+        post.update(ups_map)
+        for k in ups_map:
+            r = next(x for x in releases_map[k] if x[1] == post[k])
+            for req in r[2]:
+                tgt = (k[0], req["package"])
+                if tgt not in post or not inr(vt(post[tgt]), req["range"]):
+                    return False
+        for q, vq in post.items():
+            r = next(x for x in releases_map[q] if x[1] == vq)
+            for req in r[2]:
+                tgt = (q[0], req["package"])
+                if tgt in ups_map and (tgt not in post or not inr(vt(post[tgt]), req["range"])):
+                    return False
+        return True
+
+    feed_c = Caller("feed", "feed", None)
+    scan_c = Caller("scanner", "scanner", None)
+    ops_c = Caller("ops", "ops", None)
+    _, engine = create_app(db_path=":memory:")
+    try:
+        for seed in range(160):
+            rnd = random.Random(seed)
+            ecos = [None, "wren"] if seed % 2 == 0 else [None, "wren", "heron", "crane"]
+            pkgs = [(rnd.choice(ecos), f"p{i}") for i in range(6)]
+            deps = [
+                {
+                    "deployment_id": f"d{i}",
+                    "team_id": "t1",
+                    "criticality": rnd.randint(1, 5),
+                    "windows": sorted(rnd.sample(range(7), rnd.randint(3, 7))),
+                }
+                for i in range(4)
+            ]
+            st, _ = engine.handle_reset(json.dumps({
+                "feed_token": "ft", "scanner_token": "st", "ops_token": "ot",
+                "teams": [{"team_id": "t1", "token": "tt1"}], "deployments": deps,
+            }).encode())
+            assert st == 204
+            kc = 0
+
+            def nk() -> str:
+                nonlocal kc
+                kc += 1
+                return f"k{seed}-{kc}"
+
+            releases_map: dict[tuple[str, str], list[list[Any]]] = {}
+            for e, p in pkgs:
+                vs = sorted(rnd.sample([(a, b, 0) for a in range(1, 4) for b in range(0, 3)], rnd.randint(2, 5)))
+                releases_map[(e or "plain", p)] = [[v, ".".join(map(str, v)), []] for v in vs]
+            for (e, p), lst in releases_map.items():
+                for r in lst:
+                    cand = [(e2 or "plain", p2) for (e2, p2) in pkgs if (e2 or "plain") == e and p2 != p]
+                    rq = []
+                    if cand and rnd.random() < 0.6:
+                        for _, p2 in rnd.sample(cand, min(len(cand), rnd.randint(1, 2))):
+                            allv = [x[0] for x in releases_map.get((e, p2), [])] or [(1, 0, 0)]
+                            lo = rnd.choice([None] + allv)
+                            hi = rnd.choice([None] + allv)
+                            if lo and hi and not lo < hi:
+                                lo, hi = (None, hi) if rnd.random() < 0.5 else (lo, None)
+                            rq.append({
+                                "package": p2,
+                                "range": {
+                                    "introduced": ".".join(map(str, lo)) if lo else None,
+                                    "fixed": ".".join(map(str, hi)) if hi else None,
+                                },
+                            })
+                    r[2] = rq
+            for (e, p), lst in releases_map.items():
+                for _, ver_s, rq in lst:
+                    body = {"package": p, "version": ver_s, "day": 0, "requires": rq}
+                    if e != "plain":
+                        body["ecosystem"] = e
+                    assert engine.handle_post_releases(feed_c, "/releases", nk(), body)[0] == 201
+            for i in range(rnd.randint(2, 6)):
+                e, p = rnd.choice(list(releases_map))
+                allv = [x[0] for x in releases_map[(e, p)]]
+                rs = []
+                for _ in range(rnd.randint(1, 2)):
+                    lo = rnd.choice([None] + allv)
+                    hi = rnd.choice([None] + allv)
+                    if lo and hi and not lo < hi:
+                        lo, hi = None, hi
+                    rs.append({
+                        "introduced": ".".join(map(str, lo)) if lo else None,
+                        "fixed": ".".join(map(str, hi)) if hi else None,
+                    })
+                sev = rnd.choice([10, 50, 75, 95])
+                body = {"advisory_id": f"A{i}", "package": p, "ranges": rs, "severity": sev, "likelihood": 100, "day": 0}
+                if e != "plain":
+                    body["ecosystem"] = e
+                assert engine.handle_post_advisories(feed_c, "/advisories", nk(), body)[0] == 201
+            run_by_dep = {}
+            for d in deps:
+                mine = rnd.sample(list(releases_map), rnd.randint(2, min(5, len(releases_map))))
+                run_by_dep[d["deployment_id"]] = {k: rnd.choice(releases_map[k])[1] for k in mine}
+                pkgs_b = [
+                    ({"package": k[1], "version": v} | ({"ecosystem": k[0]} if k[0] != "plain" else {}))
+                    for k, v in run_by_dep[d["deployment_id"]].items()
+                ]
+                assert engine.handle_post_scan(
+                    scan_c, d["deployment_id"], f"/deployments/{d['deployment_id']}/scans", nk(),
+                    {"day": 1, "packages": pkgs_b},
+                )[0] == 200
+            yanked = set()
+            for k in releases_map:
+                if rnd.random() < 0.15:
+                    v = rnd.choice(releases_map[k])[1]
+                    body = {"package": k[1], "version": v, "day": 1} | ({"ecosystem": k[0]} if k[0] != "plain" else {})
+                    if engine.handle_post_yanks(feed_c, "/yanks", nk(), body)[0] == 200:
+                        yanked.add((k, v))
+            pd = 2 + rnd.randint(0, 6)
+            for d in deps:
+                if rnd.random() < 0.25:
+                    assert engine.handle_post_freezes(
+                        ops_c, "/freezes", nk(),
+                        {"deployment_id": d["deployment_id"], "from": pd, "until": pd, "day": 1},
+                    )[0] == 201
+            slots = rnd.randint(1, 6)
+            st, resp_raw = engine.handle_post_plans(ops_c, "/plans", nk(), {"day": pd, "slots": slots})
+            assert st == 201
+            resp = json.loads(resp_raw)
+            ups_by_dep: dict[str, dict[tuple[str, str], str]] = {}
+            slotkeys = set()
+            for u in resp["plan"]["upgrades"]:
+                e = u["ecosystem"]
+                k = (e, u["package"])
+                d = u["deployment_id"]
+                assert k in run_by_dep[d]
+                assert (k, u["version"]) not in yanked
+                assert vt(u["version"]) > vt(run_by_dep[d][k])
+                assert k not in ups_by_dep.setdefault(d, {})
+                ups_by_dep[d][k] = u["version"]
+                slotkeys.add((e, u["package"], u["version"]) if e != "plain" else (d, k, u["version"]))
+            assert len(slotkeys) <= slots
+            for d, uu in ups_by_dep.items():
+                assert closure_ok(releases_map, run_by_dep[d], uu), f"seed={seed} dep={d} uu={uu}"
+    finally:
+        engine.storage.close()
+
+
+def test_exposures_pagination_and_read_cache_invalidation(env) -> None:
+    """Verify paginated GET /exposures & GET /summary (current and as_of) stay exact across mutations."""
+    client, _, _ = env
+    for i, (eco, pkg) in enumerate([("plain", "p1"), ("wren", "p2"), ("heron", "p3")]):
+        ef = {} if eco == "plain" else {"ecosystem": eco}
+        assert client.request(
+            "POST", "/releases", token="tok-feed", idem_key=f"ci-r{i}a",
+            body={"package": pkg, "version": "1.0.0", "day": 0, **ef},
+        )[0] == 201
+        assert client.request(
+            "POST", "/releases", token="tok-feed", idem_key=f"ci-r{i}b",
+            body={"package": pkg, "version": "2.0.0", "day": 0, **ef},
+        )[0] == 201
+        assert client.request(
+            "POST", "/advisories", token="tok-feed", idem_key=f"ci-a{i}",
+            body={
+                "advisory_id": f"A{i}", "package": pkg,
+                "ranges": [{"introduced": None, "fixed": "2.0.0"}],
+                "severity": 80, "likelihood": 100, "day": 0, **ef,
+            },
+        )[0] == 201
+
+    pkgs = [
+        {"package": "p1", "version": "1.0.0"},
+        {"ecosystem": "wren", "package": "p2", "version": "1.0.0"},
+        {"ecosystem": "heron", "package": "p3", "version": "1.0.0"},
+    ]
+    assert client.request("POST", "/deployments/d1/scans", token="tok-scan", idem_key="ci-s1", body={"day": 1, "packages": pkgs})[0] == 200
+    assert client.request("POST", "/deployments/d2/scans", token="tok-scan", idem_key="ci-s2", body={"day": 1, "packages": pkgs})[0] == 200
+
+    # Paginate all 6 exposures with limit=2 (populates read caches)
+    seen = []
+    after = None
+    while True:
+        qs = "limit=2" + (f"&after={after}" if after else "")
+        st, body, _ = client.request("GET", f"/exposures?{qs}", token="tok-ops")
+        assert st == 200
+        for e in body["exposures"]:
+            seen.append((e["deployment_id"], e["advisory_id"]))
+        if not body["has_more"]:
+            break
+        last = body["exposures"][-1]
+        after = f"{last['deployment_id']}/{last['advisory_id']}"
+    assert seen == [("d1", "A0"), ("d1", "A1"), ("d1", "A2"), ("d2", "A0"), ("d2", "A1"), ("d2", "A2")]
+
+    # Warm summary cache on day 1
+    st, sm1, _ = client.request("GET", "/summary", token="tok-ops")
+    assert st == 200 and sm1["open_exposures"] == 6
+
+    # Mutate on day 2: close A0 on d1, exploit A1
+    assert client.request(
+        "POST", "/deployments/d1/scans", token="tok-scan", idem_key="ci-s3",
+        body={
+            "day": 2,
+            "packages": [
+                {"package": "p1", "version": "2.0.0"},
+                {"ecosystem": "wren", "package": "p2", "version": "1.0.0"},
+                {"ecosystem": "heron", "package": "p3", "version": "1.0.0"},
+            ],
+        },
+    )[0] == 200
+    assert client.request("POST", "/advisories/A1/exploited", token="tok-feed", idem_key="ci-e1", body={"day": 2})[0] == 200
+
+    # Current reads must reflect mutations immediately (no stale cache)
+    st, sm2, _ = client.request("GET", "/summary", token="tok-ops")
+    assert st == 200 and sm2["open_exposures"] == 5 and sm2["exploited_open"] == 2
+    st, ex_cur, _ = client.request("GET", "/exposures?limit=2&after=d1/A0", token="tok-ops")
+    assert st == 200 and [(e["deployment_id"], e["advisory_id"]) for e in ex_cur["exposures"]] == [("d1", "A1"), ("d1", "A2")]
+    assert ex_cur["has_more"] is True
+
+    # Historical as_of=1 pagination must still return all 6 exposures unexploited
+    st, ex_asof, _ = client.request("GET", "/exposures?as_of=1&limit=2&after=d1/A1", token="tok-ops")
+    assert st == 200 and [(e["deployment_id"], e["advisory_id"]) for e in ex_asof["exposures"]] == [("d1", "A2"), ("d2", "A0")]
+    assert ex_asof["has_more"] is True and all(not e["exploited"] for e in ex_asof["exposures"])
+    st, sm_asof, _ = client.request("GET", "/summary?as_of=1", token="tok-ops")
+    assert st == 200 and sm_asof == sm1

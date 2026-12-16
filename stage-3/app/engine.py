@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 import hashlib
 import json
 from typing import Any, Optional, Union
@@ -155,7 +155,19 @@ class ExposureEngine:
         self.freezes_by_dep: dict[str, list[Freeze]] = {}
         self.plans: dict[int, Plan] = {}
         self.idempotency: dict[tuple[str, str], IdempotencyRecord] = {}
+        self.sorted_dep_ids: list[str] = []
+        self.sorted_dep_ids_by_team: dict[str, list[str]] = {}
+        self._summary_cache: dict[int, str] = {}
+        self._exposures_cache: dict[tuple[Any, ...], str] = {}
+        self._via_cache: dict[tuple[str, int, str], dict[str, list[str]]] = {}
+        self._sorted_exp_aids_by_dep: dict[str, list[str]] = {}
         self._load_from_storage()
+
+    def _invalidate_read_caches(self) -> None:
+        self._summary_cache.clear()
+        self._exposures_cache.clear()
+        self._via_cache.clear()
+        self._sorted_exp_aids_by_dep.clear()
 
     def _load_from_storage(self) -> None:
         state = self.storage.load_all()
@@ -230,6 +242,12 @@ class ExposureEngine:
             self.freezes_by_dep.setdefault(f.deployment_id, []).append(f)
         self.plans = plans
         self.idempotency = idempotency
+        self.sorted_dep_ids = sorted(deployments.keys())
+        by_team: dict[str, list[str]] = {}
+        for did in self.sorted_dep_ids:
+            by_team.setdefault(deployments[did].team_id, []).append(did)
+        self.sorted_dep_ids_by_team = by_team
+        self._invalidate_read_caches()
 
     # --- Historical lookup helpers ---
 
@@ -1081,6 +1099,7 @@ class ExposureEngine:
         self.used_tokens.add(new_token)
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 200, resp_json
 
     def handle_post_releases(
@@ -1152,6 +1171,7 @@ class ExposureEngine:
         self.releases.setdefault(pkey, {})[ver_key] = rel
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 201, resp_json
 
     def handle_post_yanks(
@@ -1221,6 +1241,7 @@ class ExposureEngine:
         rel.yanked_day = day
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 200, resp_json
 
     def handle_post_freezes(
@@ -1278,6 +1299,7 @@ class ExposureEngine:
         self.freezes_by_dep.setdefault(dep_id, []).append(freeze)
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 201, resp_json
 
     def handle_post_advisories(
@@ -1373,6 +1395,7 @@ class ExposureEngine:
             self.exposures_by_dep.setdefault(e.deployment_id, set()).add(e.advisory_id)
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 201, resp_json
 
     def handle_post_advisory_exploited(
@@ -1428,6 +1451,7 @@ class ExposureEngine:
         adv.exploited_day = day
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 200, resp_json
 
     def handle_get_advisory(self, advisory_id: str) -> tuple[int, str]:
@@ -1599,6 +1623,7 @@ class ExposureEngine:
             dep_exp_set.add(e.advisory_id)
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 200, resp_json
 
     def handle_get_deployment(
@@ -1721,6 +1746,7 @@ class ExposureEngine:
 
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 200, resp_json
 
     def handle_get_exposures(
@@ -1763,91 +1789,114 @@ class ExposureEngine:
         query_day = self.highest_day if as_of is None else as_of
         is_current = query_day == self.highest_day
 
-        matched_records: list[tuple[str, str, Union[Exposure, ClosedExposure]]] = []
-        if is_current:
-            if dep_filter is not None:
-                for aid in self.exposures_by_dep.get(dep_filter, ()):
-                    if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
-                        continue
-                    k = (dep_filter, aid)
-                    if after_key is None or k > after_key:
-                        matched_records.append((dep_filter, aid, self.exposures[k]))
-            elif caller.role == "team":
-                for dep in self.deployments.values():
-                    if dep.team_id != caller.team_id:
-                        continue
-                    did = dep.deployment_id
-                    for aid in self.exposures_by_dep.get(did, ()):
-                        if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
-                            continue
-                        k = (did, aid)
-                        if after_key is None or k > after_key:
-                            matched_records.append((did, aid, self.exposures[k]))
-            else:
-                for (did, aid), exp in self.exposures.items():
-                    if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
-                        continue
-                    if after_key is None or (did, aid) > after_key:
-                        matched_records.append((did, aid, exp))
-        else:
-            if dep_filter is not None:
-                dep_ids_iter = [dep_filter]
-            elif caller.role == "team":
-                dep_ids_iter = [
-                    d.deployment_id
-                    for d in self.deployments.values()
-                    if d.team_id == caller.team_id
-                ]
-            else:
-                dep_ids_iter = None
+        cache_key = (
+            caller.team_id if caller.role == "team" else None,
+            dep_filter,
+            eco_filter,
+            after_key,
+            limit,
+            query_day,
+        )
+        cached_resp = self._exposures_cache.get(cache_key)
+        if cached_resp is not None:
+            return 200, cached_resp
 
-            if dep_ids_iter is not None:
-                for did in dep_ids_iter:
-                    for aid in self.exposures_by_dep.get(did, ()):
-                        exp = self.exposures[(did, aid)]
+        if dep_filter is not None:
+            if after_key is not None and dep_filter < after_key[0]:
+                dep_list: list[str] = []
+            else:
+                dep_list = [dep_filter]
+        elif caller.role == "team":
+            dep_list = self.sorted_dep_ids_by_team.get(caller.team_id or "", [])
+        else:
+            dep_list = self.sorted_dep_ids
+
+        start_idx = (
+            bisect_left(dep_list, after_key[0])
+            if (after_key is not None and dep_list)
+            else 0
+        )
+
+        page: list[tuple[str, str, Union[Exposure, ClosedExposure]]] = []
+        has_more = False
+        advisories = self.advisories
+        exposures = self.exposures
+        exposures_by_dep = self.exposures_by_dep
+
+        if is_current:
+            sorted_aids_cache = self._sorted_exp_aids_by_dep
+            for idx in range(start_idx, len(dep_list)):
+                did = dep_list[idx]
+                aids = sorted_aids_cache.get(did)
+                if aids is None:
+                    raw_aids = exposures_by_dep.get(did)
+                    aids = sorted(raw_aids) if raw_aids else []
+                    sorted_aids_cache[did] = aids
+                if not aids:
+                    continue
+                if after_key is not None and did == after_key[0]:
+                    aid_start = bisect_right(aids, after_key[1])
+                else:
+                    aid_start = 0
+                for j in range(aid_start, len(aids)):
+                    aid = aids[j]
+                    if eco_filter is not None and advisories[aid].ecosystem != eco_filter:
+                        continue
+                    if len(page) == limit:
+                        has_more = True
+                        break
+                    page.append((did, aid, exposures[(did, aid)]))
+                if has_more:
+                    break
+        else:
+            closed_by_dep = self.closed_exposures_by_dep
+            for idx in range(start_idx, len(dep_list)):
+                did = dep_list[idx]
+                after_aid = after_key[1] if (after_key is not None and did == after_key[0]) else None
+                dep_matches: list[tuple[str, Union[Exposure, ClosedExposure]]] = []
+                raw_aids = exposures_by_dep.get(did)
+                if raw_aids:
+                    for aid in raw_aids:
+                        if after_aid is not None and aid <= after_aid:
+                            continue
+                        exp = exposures[(did, aid)]
                         if exp.opened_day > query_day:
                             continue
-                        if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
+                        if eco_filter is not None and advisories[aid].ecosystem != eco_filter:
                             continue
-                        if after_key is None or (did, aid) > after_key:
-                            matched_records.append((did, aid, exp))
-                    for ce in self.closed_exposures_by_dep.get(did, ()):
+                        dep_matches.append((aid, exp))
+                raw_closed = closed_by_dep.get(did)
+                if raw_closed:
+                    for ce in raw_closed:
                         if not (ce.opened_day <= query_day < ce.closed_day):
                             continue
                         aid = ce.advisory_id
-                        if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
+                        if after_aid is not None and aid <= after_aid:
                             continue
-                        if after_key is None or (did, aid) > after_key:
-                            matched_records.append((did, aid, ce))
-            else:
-                for (did, aid), exp in self.exposures.items():
-                    if exp.opened_day > query_day:
-                        continue
-                    if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
-                        continue
-                    if after_key is None or (did, aid) > after_key:
-                        matched_records.append((did, aid, exp))
-                for ce in self.closed_exposures:
-                    if not (ce.opened_day <= query_day < ce.closed_day):
-                        continue
-                    did = ce.deployment_id
-                    aid = ce.advisory_id
-                    if eco_filter is not None and self.advisories[aid].ecosystem != eco_filter:
-                        continue
-                    if after_key is None or (did, aid) > after_key:
-                        matched_records.append((did, aid, ce))
-
-        matched_records.sort(key=lambda x: (x[0], x[1]))
-        has_more = len(matched_records) > limit
-        page = matched_records[:limit]
+                        if eco_filter is not None and advisories[aid].ecosystem != eco_filter:
+                            continue
+                        dep_matches.append((aid, ce))
+                if not dep_matches:
+                    continue
+                dep_matches.sort(key=lambda x: x[0])
+                rem = limit - len(page)
+                if len(dep_matches) > rem:
+                    for aid, rec_e in dep_matches[:rem]:
+                        page.append((did, aid, rec_e))
+                    has_more = True
+                    break
+                for aid, rec_e in dep_matches:
+                    page.append((did, aid, rec_e))
 
         pkgs_cache: dict[str, dict[PackageKey, str]] = {}
         graph_cache: dict[tuple[str, str], tuple[dict[str, list[str]], set[str]]] = {}
-        via_cache: dict[tuple[str, str, str], list[str]] = {}
+        via_cache_global = self._via_cache
+        if len(via_cache_global) > 4096:
+            via_cache_global.clear()
 
         out: list[dict[str, Any]] = []
         for dep_id, adv_id, exp in page:
-            adv = self.advisories[adv_id]
+            adv = advisories[adv_id]
             dep_pkgs = pkgs_cache.get(dep_id)
             if dep_pkgs is None:
                 dep_pkgs = (
@@ -1857,23 +1906,29 @@ class ExposureEngine:
                 )
                 pkgs_cache[dep_id] = dep_pkgs
 
-            via_key = (dep_id, adv.ecosystem, adv.package)
-            via_list = via_cache.get(via_key)
+            eco = adv.ecosystem
+            pkg = adv.package
+            vmap_key = (dep_id, query_day, eco)
+            vmap = via_cache_global.get(vmap_key)
+            if vmap is None:
+                vmap = {}
+                via_cache_global[vmap_key] = vmap
+            via_list = vmap.get(pkg)
             if via_list is None:
-                gkey = (dep_id, adv.ecosystem)
+                gkey = (dep_id, eco)
                 graph = graph_cache.get(gkey)
                 if graph is None:
-                    graph = _build_eco_dep_graph(dep_pkgs, adv.ecosystem, self.releases)
+                    graph = _build_eco_dep_graph(dep_pkgs, eco, self.releases)
                     graph_cache[gkey] = graph
-                via_list = _compute_via_from_graph(adv.package, graph[0], graph[1])
-                via_cache[via_key] = via_list
+                via_list = _compute_via_from_graph(pkg, graph[0], graph[1])
+                vmap[pkg] = via_list
 
             out.append(
                 {
                     "deployment_id": dep_id,
                     "advisory_id": adv_id,
-                    "ecosystem": adv.ecosystem,
-                    "package": adv.package,
+                    "ecosystem": eco,
+                    "package": pkg,
                     "version": dep_pkgs[adv.pkg_key],
                     "via": via_list,
                     "opened_day": exp.opened_day,
@@ -1883,7 +1938,11 @@ class ExposureEngine:
                 }
             )
 
-        return 200, _json_dumps({"exposures": out, "has_more": has_more})
+        resp_json = _json_dumps({"exposures": out, "has_more": has_more})
+        if len(self._exposures_cache) >= 512:
+            self._exposures_cache.clear()
+        self._exposures_cache[cache_key] = resp_json
+        return 200, resp_json
 
     def handle_post_plans(
         self, caller: Caller, path: str, idem_key: str, parsed_body: dict[str, Any]
@@ -1942,6 +2001,7 @@ class ExposureEngine:
         self.plans[day] = plan
         self.highest_day = new_highest
         self.idempotency[(caller.caller_id, idem_key)] = rec
+        self._invalidate_read_caches()
         return 201, resp_json
 
     def handle_get_summary(
@@ -1965,22 +2025,29 @@ class ExposureEngine:
         else:
             query_day = self.highest_day
 
+        cached_sum = self._summary_cache.get(query_day)
+        if cached_sum is not None:
+            return 200, cached_sum
+
+        advisories = self.advisories
         if query_day == self.highest_day:
+            deployments = self.deployments
             open_exposures = len(self.exposures)
             overdue = 0
             exploited_open = 0
             risk = 0
             for (dep_id, adv_id), exp in self.exposures.items():
-                dep = self.deployments[dep_id]
-                adv = self.advisories[adv_id]
+                adv = advisories[adv_id]
+                w = deployments[dep_id].criticality * adv.severity
+                ed = adv.exploited_day
+                if ed is not None and ed <= query_day:
+                    exploited_open += 1
+                    w *= 10
                 if query_day > exp.fix_by:
                     overdue += 1
-                if adv.exploited_day is not None and adv.exploited_day <= query_day:
-                    exploited_open += 1
-                risk += exposure_weight(
-                    dep.criticality, adv.severity, adv.exploited_day, exp.fix_by, query_day
-                )
-            return 200, _json_dumps(
+                    w *= 5
+                risk += w
+            resp_json = _json_dumps(
                 {
                     "day": query_day,
                     "open_exposures": open_exposures,
@@ -1989,6 +2056,8 @@ class ExposureEngine:
                     "risk": risk,
                 }
             )
+            self._summary_cache[query_day] = resp_json
+            return 200, resp_json
 
         crit_cache: dict[str, int] = {}
         open_exposures = 0
@@ -2000,37 +2069,42 @@ class ExposureEngine:
             if exp.opened_day > query_day:
                 continue
             open_exposures += 1
-            adv = self.advisories[adv_id]
-            if query_day > exp.fix_by:
-                overdue += 1
-            if adv.exploited_day is not None and adv.exploited_day <= query_day:
-                exploited_open += 1
+            adv = advisories[adv_id]
             crit = crit_cache.get(dep_id)
             if crit is None:
                 crit = self._config_at(dep_id, query_day).criticality
                 crit_cache[dep_id] = crit
-            risk += exposure_weight(
-                crit, adv.severity, adv.exploited_day, exp.fix_by, query_day
-            )
+            w = crit * adv.severity
+            ed = adv.exploited_day
+            if ed is not None and ed <= query_day:
+                exploited_open += 1
+                w *= 10
+            if query_day > exp.fix_by:
+                overdue += 1
+                w *= 5
+            risk += w
 
         for ce in self.closed_exposures:
             if not (ce.opened_day <= query_day < ce.closed_day):
                 continue
             open_exposures += 1
-            adv = self.advisories[ce.advisory_id]
+            adv = advisories[ce.advisory_id]
+            dep_id = ce.deployment_id
+            crit = crit_cache.get(dep_id)
+            if crit is None:
+                crit = self._config_at(dep_id, query_day).criticality
+                crit_cache[dep_id] = crit
+            w = crit * adv.severity
+            ed = adv.exploited_day
+            if ed is not None and ed <= query_day:
+                exploited_open += 1
+                w *= 10
             if query_day > ce.fix_by:
                 overdue += 1
-            if adv.exploited_day is not None and adv.exploited_day <= query_day:
-                exploited_open += 1
-            crit = crit_cache.get(ce.deployment_id)
-            if crit is None:
-                crit = self._config_at(ce.deployment_id, query_day).criticality
-                crit_cache[ce.deployment_id] = crit
-            risk += exposure_weight(
-                crit, adv.severity, adv.exploited_day, ce.fix_by, query_day
-            )
+                w *= 5
+            risk += w
 
-        return 200, _json_dumps(
+        resp_json = _json_dumps(
             {
                 "day": query_day,
                 "open_exposures": open_exposures,
@@ -2039,3 +2113,5 @@ class ExposureEngine:
                 "risk": risk,
             }
         )
+        self._summary_cache[query_day] = resp_json
+        return 200, resp_json

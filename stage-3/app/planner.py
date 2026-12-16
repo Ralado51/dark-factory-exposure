@@ -142,6 +142,8 @@ class DepEcoContext:
     rel_dep_sigs: dict[str, dict[int, tuple[int, tuple[tuple[str, Optional[VersionKey], Optional[VersionKey]], ...]]]]
     # p -> True if p has any outgoing req in avail_rels[p] or any incoming req in all_rev_callers[p]
     has_dep_constraints: dict[str, bool]
+    gidx: Optional[_GlobalDepIndex] = None
+    sorted_active: Optional[dict[PackageKey, list[Release]]] = None
 
 
 @dataclass(slots=True)
@@ -232,6 +234,7 @@ def _build_dep_eco_context(
     releases: dict[PackageKey, dict[VersionKey, Release]],
     sorted_active: dict[PackageKey, list[Release]],
     gidx: Optional[_GlobalDepIndex] = None,
+    pv_cache: Optional[dict[tuple[str, str], VersionKey]] = None,
 ) -> DepEcoContext:
     eco_pkgs = tuple(sorted(pkg for (e, pkg) in dep.packages.keys() if e == eco))
     pkgs_set = frozenset(eco_pkgs)
@@ -240,7 +243,15 @@ def _build_dep_eco_context(
 
     for pkg in eco_pkgs:
         pkey = (eco, pkg)
-        cur_vk = parse_version(eco, dep.packages[pkey])
+        ver_str = dep.packages[pkey]
+        if pv_cache is not None:
+            pvk = (eco, ver_str)
+            cur_vk = pv_cache.get(pvk)
+            if cur_vk is None:
+                cur_vk = parse_version(eco, ver_str)
+                pv_cache[pvk] = cur_vk
+        else:
+            cur_vk = parse_version(eco, ver_str)
         cur_rel = releases[pkey][cur_vk]
         cur_rels[pkg] = cur_rel
 
@@ -298,8 +309,6 @@ def _build_dep_eco_context(
                 r.requires for r in avail_rels[p]
             )
             has_dep_constraints[p] = any_out or bool(all_rev_callers[p])
-            if has_dep_constraints[p]:
-                rel_dep_sigs[p] = _get_global_rel_sigs(gidx, pkey, sorted_active.get(pkey, []))
     else:
         all_rev_callers = {p: set() for p in eco_pkgs}
         inc_range_map: dict[
@@ -335,6 +344,8 @@ def _build_dep_eco_context(
         incoming_ranges=incoming_ranges,
         rel_dep_sigs=rel_dep_sigs,
         has_dep_constraints=has_dep_constraints,
+        gidx=gidx,
+        sorted_active=sorted_active if gidx is not None else None,
     )
 
 
@@ -407,6 +418,11 @@ def _get_rel_dep_sigs(
 ) -> dict[int, tuple[int, tuple[tuple[str, Optional[VersionKey], Optional[VersionKey]], ...]]]:
     sigs = ctx.rel_dep_sigs.get(pkg)
     if sigs is not None:
+        return sigs
+    if ctx.gidx is not None and ctx.sorted_active is not None:
+        pkey = (ctx.eco, pkg)
+        sigs = _get_global_rel_sigs(ctx.gidx, pkey, ctx.sorted_active.get(pkey, []))
+        ctx.rel_dep_sigs[pkg] = sigs
         return sigs
     inc_list = ctx.incoming_ranges[pkg]
     sigs = {}
@@ -1508,10 +1524,12 @@ def plan_optimized_s3(
         if rd is None:
             return (0.0, 0.0, 0)
         rel_idx = rd.rel_idx_by_id[id(rel)]
+        m = rd.masks[rel_idx]
+        if m == 0 and (dep_id, pkey) not in today_exps_by_pair:
+            return (0.0, 0.0, 0)
         open_mask, tot_u30, tot_udn, tot_uhq, tot_utod, nz_mask, diff_by_bit = get_pair_open_stats(
             dep_id, pkey
         )
-        m = rd.masks[rel_idx]
         if open_mask == 0 and m == 0:
             return (0.0, 0.0, 0)
         crit = deployments[dep_id].criticality
@@ -1554,6 +1572,7 @@ def plan_optimized_s3(
 
     # Precompute global dependency index ONCE across all packages
     gidx = _build_global_dep_index(releases, sorted_active)
+    pv_cache: dict[tuple[str, str], VersionKey] = {}
 
     # Lazy DepEcoContext per (dep_id, eco)
     ctx_cache: dict[tuple[str, str], DepEcoContext] = {}
@@ -1562,7 +1581,9 @@ def plan_optimized_s3(
         k = (dep_id, eco)
         c = ctx_cache.get(k)
         if c is None:
-            c = _build_dep_eco_context(deployments[dep_id], eco, releases, sorted_active, gidx=gidx)
+            c = _build_dep_eco_context(
+                deployments[dep_id], eco, releases, sorted_active, gidx=gidx, pv_cache=pv_cache
+            )
             ctx_cache[k] = c
         return c
 
@@ -1729,8 +1750,25 @@ def plan_optimized_s3(
     # 3. Best beneficial multi-package co-upgrade per (dep_id, pkey)
     #    (dep_id, pkey) -> (delta_u, pri, neval, ntod, slot_cost)
     co_upgrade_best: dict[tuple[str, PackageKey], tuple[dict[str, Release], float, float, int, int]] = {}
+    co_keys_by_dep_eco: dict[tuple[str, str], set[PackageKey]] = {}
     # Pairs that could benefit from co-upgrade solving
     pending_co_candidates: dict[tuple[str, PackageKey], float] = {}
+
+    def _pop_co_best(dep_id: str, pkey: PackageKey) -> None:
+        if co_upgrade_best.pop((dep_id, pkey), None) is not None:
+            ks = co_keys_by_dep_eco.get((dep_id, pkey[0]))
+            if ks is not None:
+                ks.discard(pkey)
+                if not ks:
+                    co_keys_by_dep_eco.pop((dep_id, pkey[0]), None)
+
+    def _set_co_best(
+        dep_id: str,
+        pkey: PackageKey,
+        sol: tuple[dict[str, Release], float, float, int, int],
+    ) -> None:
+        co_upgrade_best[(dep_id, pkey)] = sol
+        co_keys_by_dep_eco.setdefault((dep_id, pkey[0]), set()).add(pkey)
 
     def refresh_pkg_best_bundle(pkey: PackageKey) -> None:
         sb = shared_single_bundles.get(pkey)
@@ -1775,7 +1813,7 @@ def plan_optimized_s3(
 
     def solve_co_for_pair(dep_id: str, pkey: PackageKey, rem_slots: int) -> None:
         pair = (dep_id, pkey)
-        co_upgrade_best.pop(pair, None)
+        _pop_co_best(dep_id, pkey)
         if pair in upgraded_pairs or rem_slots < 1:
             return
         eco, pkg = pkey
@@ -1801,7 +1839,7 @@ def plan_optimized_s3(
         if sol is not None:
             delta_u, _, s_neval, _, _ = sol
             if s_neval >= 0.0:
-                co_upgrade_best[pair] = sol
+                _set_co_best(dep_id, pkey, sol)
 
     def refresh_pair_options(
         dep_id: str,
@@ -1813,7 +1851,7 @@ def plan_optimized_s3(
         eco, pkg = pkey
         pair = (dep_id, pkey)
         plain_single_best.pop(pair, None)
-        co_upgrade_best.pop(pair, None)
+        _pop_co_best(dep_id, pkey)
         pending_co_candidates.pop(pair, None)
 
         dirty_shared = False
@@ -1880,9 +1918,13 @@ def plan_optimized_s3(
             m = masks[r_idx]
             if (open_mask & m) == open_mask:
                 continue
-            any_eval_closed = True
             r = rels[r_idx]
-            if has_deps:
+            if r.requires:
+                assert ctx is not None
+                if not all(req.package in ctx.pkgs_set for req in r.requires):
+                    continue
+            any_eval_closed = True
+            if has_deps or r.requires:
                 assert ctx is not None
                 valid_1 = _is_single_upgrade_valid(ctx, dep_up, pkg, r)
             else:
@@ -2065,6 +2107,8 @@ def plan_optimized_s3(
                 piggybacks.append((did, sub, tot_p, tot_ne, tot_nt))
         return piggybacks
 
+    re_co_budget = [35 if total_today_pairs > 400 else 150]
+
     def _refresh_neighbors(
         did: str,
         eco: str,
@@ -2073,10 +2117,7 @@ def plan_optimized_s3(
         allow_co_solve: bool,
         dirty_bundles: set[PackageKey],
     ) -> None:
-        """Refresh only the upgraded packages and their direct dependency neighbors on (did, eco)."""
-        epkgs = exposed_pairs_by_dep_eco.get((did, eco))
-        if not epkgs:
-            return
+        """Refresh upgraded packages, their direct dependency neighbors, and overlapping co-upgrades."""
         to_ref: set[str] = set()
         for up_pkg in upgraded_pkgs:
             to_ref.add(up_pkg)
@@ -2086,15 +2127,39 @@ def plan_optimized_s3(
             revs = gidx.global_rev_callers.get(pkey_u)
             if revs:
                 to_ref.update(revs)
+
+        # Evict any cached multi-hop co-upgrade on (did, eco) whose delta_u touches to_ref
+        co_pkeys = co_keys_by_dep_eco.get((did, eco))
+        if co_pkeys:
+            to_evict_co: list[PackageKey] = []
+            for c_pk in co_pkeys:
+                sol = co_upgrade_best.get((did, c_pk))
+                if sol is None or any(p in to_ref for p in sol[0].keys()):
+                    to_evict_co.append(c_pk)
+            for c_pk in to_evict_co:
+                _pop_co_best(did, c_pk)
+
+        epkgs = exposed_pairs_by_dep_eco.get((did, eco))
+        if not epkgs:
+            return
+        up_set = set(upgraded_pkgs)
         for epkg in epkgs:
-            if epkg in to_ref:
-                refresh_pair_options(
-                    did,
-                    (eco, epkg),
-                    rem_slots,
-                    allow_co_solve=allow_co_solve,
-                    dirty_bundles=dirty_bundles,
-                )
+            if epkg not in to_ref:
+                continue
+            pair_e = (did, (eco, epkg))
+            if epkg not in up_set and pair_e in upgraded_pairs:
+                continue
+            can_co = allow_co_solve and re_co_budget[0] > 0
+            before_co = len(co_upgrade_best)
+            refresh_pair_options(
+                did,
+                (eco, epkg),
+                rem_slots,
+                allow_co_solve=can_co,
+                dirty_bundles=dirty_bundles,
+            )
+            if can_co and epkg not in up_set and len(co_upgrade_best) >= before_co:
+                re_co_budget[0] -= 1
 
     def _sweep_free_zero_slot_upgrades(watch_pkeys: Optional[set[PackageKey]] = None) -> None:
         """Apply beneficial 0-slot shared upgrades enabled by newly opened shared slots."""
@@ -2194,12 +2259,15 @@ def plan_optimized_s3(
                 best_shared_rank = sc
                 best_shared_action = (pkey, rel, dict(members), tot_pri, tot_tod)
 
-        # Find best co-upgrade action (deduplicated by signature, piggyback top 12 shared sigs)
+        # Find best co-upgrade action (deduplicated by signature, piggyback top 6 shared sigs)
         best_co_score = None
         best_co_action = None
         shared_sig_reps: dict[tuple, tuple[float, str, PackageKey, dict[str, Release], float, float, int, int]] = {}
         for (did, pkey), (delta_u, s_pri, s_neval, s_ntod, _) in list(co_upgrade_best.items()):
             eco = pkey[0]
+            if any((did, (eco, p)) in upgraded_pairs for p in delta_u.keys()):
+                _pop_co_best(did, pkey)
+                continue
             cur_cost = sum(
                 _slot_cost_of_release(eco, p, r, chosen_shared_slots)
                 for p, r in delta_u.items()
@@ -2219,7 +2287,7 @@ def plan_optimized_s3(
                 sc = (gps, s_pri, float(s_ntod), s_neval, -cur_cost)
                 if best_co_score is None or sc > best_co_score:
                     best_co_score = sc
-                    best_co_action = (did, eco, delta_u, [], cur_cost, gps, s_pri, s_ntod)
+                    best_co_action = (did, pkey, eco, delta_u, [], cur_cost, gps, s_pri, s_ntod)
 
         if shared_sig_reps:
             top_shared_reps = sorted(
@@ -2231,15 +2299,15 @@ def plan_optimized_s3(
                 if piggybacks is None:
                     piggybacks = _collect_piggyback_for_shared_co_upgrade(eco, did, delta_u)
                     piggyback_cache[sig] = piggybacks
-                tot_pri = s_pri + sum(pb[2] for pb in piggybacks)
-                tot_ne = s_neval + sum(pb[3] for pb in piggybacks)
-                tot_tod = s_ntod + sum(pb[4] for pb in piggybacks)
+                tot_pri = s_pri + sum(pb[2] for pb in piggybacks if pb[0] != did)
+                tot_ne = s_neval + sum(pb[3] for pb in piggybacks if pb[0] != did)
+                tot_tod = s_ntod + sum(pb[4] for pb in piggybacks if pb[0] != did)
                 eff_cost = 0.25 if cur_cost == 0 else float(cur_cost)
                 gps = tot_pri / eff_cost
                 sc = (gps, tot_pri, float(tot_tod), tot_ne, -cur_cost)
                 if best_co_score is None or sc > best_co_score:
                     best_co_score = sc
-                    best_co_action = (did, eco, delta_u, piggybacks, cur_cost, gps, tot_pri, tot_tod)
+                    best_co_action = (did, pkey, eco, delta_u, piggybacks, cur_cost, gps, tot_pri, tot_tod)
 
         # Compare best of (plain, shared, co-upgrade) by gain-per-slot
         candidates: list[tuple[tuple[float, float, float], str]] = []
@@ -2253,7 +2321,7 @@ def plan_optimized_s3(
             )
         if best_co_action is not None:
             candidates.append(
-                ((best_co_action[5], best_co_action[6], float(best_co_action[7])), "co")
+                ((best_co_action[6], best_co_action[7], float(best_co_action[8])), "co")
             )
 
         if not candidates:
@@ -2262,9 +2330,9 @@ def plan_optimized_s3(
         candidates.sort(key=lambda x: x[0], reverse=True)
         chosen_kind = candidates[0][1]
 
-        if chosen_kind != "co" and best_co_action is not None and best_co_action[4] <= rem_slots:
+        if chosen_kind != "co" and best_co_action is not None and best_co_action[5] <= rem_slots:
             best_1_pri = candidates[0][0][0]
-            if best_co_action[6] > best_1_pri * rem_slots * 0.98 and best_co_action[4] > 1:
+            if best_co_action[7] > best_1_pri * rem_slots * 0.98 and best_co_action[5] > 1:
                 chosen_kind = "co"
 
         affected_dep_eco_pkgs: dict[tuple[str, str], list[str]] = {}
@@ -2274,12 +2342,26 @@ def plan_optimized_s3(
             assert best_plain_action is not None
             did, pkey, rel, _, _ = best_plain_action
             eco, pkg = pkey
+            if (did, pkey) in upgraded_pairs:
+                plain_single_best.pop((did, pkey), None)
+                continue
+            if rel.requires or gidx.pkg_has_any_out_req.get(pkey, False) or gidx.global_rev_callers.get(pkey):
+                ctx = get_ctx(did, eco)
+                dep_up = upgraded_by_dep_eco.get((did, eco), {})
+                if not _is_single_upgrade_valid(ctx, dep_up, pkg, rel):
+                    plain_single_best.pop((did, pkey), None)
+                    refresh_pair_options(did, pkey, rem_slots, allow_co_solve=False)
+                    continue
             add_upgrade(did, eco, pkg, rel)
             affected_dep_eco_pkgs.setdefault((did, eco), []).append(pkg)
         elif chosen_kind == "shared":
             assert best_shared_action is not None
             pkey, rel, members, _, _ = best_shared_action
             eco, pkg = pkey
+            rid = id(rel)
+            sb = shared_single_bundles.get(pkey)
+            sb_entry = sb.get(rid) if sb is not None else None
+            applied_any = False
             for did in sorted(members.keys()):
                 ctx = get_ctx(did, eco)
                 dep_up = upgraded_by_dep_eco.get((did, eco), {})
@@ -2289,16 +2371,45 @@ def plan_optimized_s3(
                     if add_upgrade(did, eco, pkg, rel):
                         new_shared_pkeys.add((eco, pkg))
                     affected_dep_eco_pkgs.setdefault((did, eco), []).append(pkg)
+                    applied_any = True
+                else:
+                    if sb_entry is not None:
+                        sb_entry[1].pop(did, None)
+            if not applied_any:
+                if sb is not None:
+                    if sb_entry is not None and not sb_entry[1]:
+                        sb.pop(rid, None)
+                    if not sb:
+                        shared_single_bundles.pop(pkey, None)
+                refresh_pkg_best_bundle(pkey)
+                continue
             new_shared_pkeys.add(pkey)
         else:
             assert best_co_action is not None
-            seed_did, eco, delta_u, piggybacks, _, _, _, _ = best_co_action
+            seed_did, seed_pkey, eco, delta_u, piggybacks, _, _, _, _ = best_co_action
+            ctx_seed = get_ctx(seed_did, eco)
+            dep_up_seed = upgraded_by_dep_eco.get((seed_did, eco), {})
+            seed_cost = sum(
+                _slot_cost_of_release(eco, p, r, chosen_shared_slots)
+                for p, r in delta_u.items()
+            )
+            combined_seed = dict(dep_up_seed)
+            combined_seed.update(delta_u)
+            if (
+                seed_cost > rem_slots
+                or any((seed_did, (eco, p)) in upgraded_pairs for p in delta_u.keys())
+                or not _check_full_eco_rule3(ctx_seed, combined_seed)
+            ):
+                _pop_co_best(seed_did, seed_pkey)
+                continue
             seed_pkgs = sorted(delta_u.keys())
             for p in seed_pkgs:
                 if add_upgrade(seed_did, eco, p, delta_u[p]):
                     new_shared_pkeys.add((eco, p))
             affected_dep_eco_pkgs.setdefault((seed_did, eco), []).extend(seed_pkgs)
             for pb_did, pb_sub, _, _, _ in piggybacks:
+                if pb_did == seed_did:
+                    continue
                 ctx = get_ctx(pb_did, eco)
                 dep_up = upgraded_by_dep_eco.get((pb_did, eco), {})
                 combined = dict(dep_up)
@@ -2431,15 +2542,17 @@ def plan_optimized_s3(
                 break
 
             dep_id, eco, delta_u = best_forced_plan
-            opened_new_shared = False
+            opened_shared_pkeys: list[PackageKey] = []
             for p_u in sorted(delta_u.keys()):
                 if add_upgrade(dep_id, eco, p_u, delta_u[p_u]):
-                    opened_new_shared = True
-            # Invalidate infeasibility cache for this (dep_id, eco) and (if new shared slot opened) this eco
+                    opened_shared_pkeys.append((eco, p_u))
+            # Invalidate infeasibility cache for this (dep_id, eco) and deployments running newly opened shared pkgs
             for k_inf in list(infeasible_at_rem.keys()):
-                if (k_inf[0] == dep_id and k_inf[1][0] == eco) or (
-                    opened_new_shared and k_inf[1][0] == eco
-                ):
+                if k_inf[0] == dep_id and k_inf[1][0] == eco:
                     infeasible_at_rem.pop(k_inf, None)
+                elif opened_shared_pkeys and k_inf[1][0] == eco:
+                    dep_pkgs = deployments[k_inf[0]].packages
+                    if any(sp in dep_pkgs for sp in opened_shared_pkeys):
+                        infeasible_at_rem.pop(k_inf, None)
 
     return upgrades
