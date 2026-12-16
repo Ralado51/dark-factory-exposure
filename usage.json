@@ -1,0 +1,15 @@
+{
+  "workspace": "/home/airtonjustino/band-oficial",
+  "sessions": 8,
+  "models": {
+    "claude-sonnet-5-5": {
+      "input": 844,
+      "cache_write": 1310995,
+      "cache_read": 51229413,
+      "output": 402442,
+      "first": "2026-12-15T12:55:52.405Z",
+      "last": "2026-12-16T18:12:08.886Z",
+      "sessions": 8
+    }
+  }
+}
