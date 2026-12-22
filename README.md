@@ -1,6 +1,6 @@
 # Dark Factory: Exposure
 
-Team: TODO (names)
+Team: JJ IA Labs (Airton Justino de Oliveira Junior)
 Track: **Exposure**
 Event: Dark Factory Hackathon (Starfield Labs x BAND), 14 to 21 December 2026
 
@@ -38,4 +38,4 @@ Services read the port from `PORT` and need no network at run time.
 
 ## Video and presentation
 
-TODO: links.
+- Video: https://youtu.be/qhIRV3Hg3Rg?si=rMKKH3CW5W5IYtXi

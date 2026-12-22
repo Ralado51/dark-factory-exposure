@@ -1,7 +1,7 @@
 # FACTORY.md
 
 Track: **Exposure** (stages 1 to 4). Result repository: this one.
-Status of the submitted run: stage 1 done, stage 2 done, stage 3 done (approved after one rejection), stage 4 done (approved first time). All four stages were delivered; final checks and the repository are being closed.
+Status of the submitted run: stage 1 done, stage 2 done, stage 3 done (approved after one rejection), stage 4 done (approved first time). All four stages were delivered.
 
 Final check on a clean clone of the result repository at commit `bb583af` (`harness run --all --mode isolated`, machine idle, 16 December 2026): stage 1, 2, 3 and 4 each pass on the shipped checks, and each stage folder claims its own stage. The harness notes that this is only part of the tests applied at judging.
 
