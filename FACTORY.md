@@ -5,11 +5,13 @@ Status of the submitted run: stage 1 done, stage 2 done, stage 3 done (approved 
 
 Final check on a clean clone of the result repository at commit `bb583af` (`harness run --all --mode isolated`, machine idle, 16 December 2026): stage 1, 2, 3 and 4 each pass on the shipped checks, and each stage folder claims its own stage. The harness notes that this is only part of the tests applied at judging.
 
+The same check was repeated on a fresh clone of the public GitHub repository at commit `25e349e`, with the same result; `harness check` also passed there.
+
 Every number below is from the room logs, `usage.json`, `agy usage` or the harness.
 
 ## 1. Seats and setup
 
-Three seats, three mandates in `mandates/`, one room per stage (`room-1.json` ... `room-N.json`), one result repository carried across the stages.
+Three seats, three mandates in `mandates/`, one room per stage (`room-1.json` ... `room-4.json`), one result repository carried across the stages.
 
 | Seat | Harness | Model | Effort | Role |
 |---|---|---|---|---|
@@ -73,7 +75,7 @@ Time is from the room logs (first to last message of a seat in each room). Token
 
 Where the time went in stage 2: the builder took about 19 min for the first revision. The first verification took 47 min and ended in a REJECT. The rework took 27 min. The second verification took 42 min and ended in an APPROVE. Verification took more wall-clock time than building.
 
-Neon quota set the schedule. Stage 1 and stage 2 fit in one 5-hour window each. Stage 3 phases: builder 17:12 to 20:18 (3h06m, including the Docker stop), first verification 20:20 to 21:01 (42 min), rework 21:02 to 21:24 (23 min), second verification 21:25 to 21:40 (15 min). Stage 3 used a whole 5-hour window and 27 points of the weekly quota, so stage 4 waits for the weekly reset (16 December, 10:38).
+Neon quota set the schedule. Stage 1 and stage 2 fit in one 5-hour window each. Stage 3 phases: builder 17:12 to 20:18 (3h06m, including the Docker stop), first verification 20:20 to 21:01 (42 min), rework 21:02 to 21:24 (23 min), second verification 21:25 to 21:40 (15 min). Stage 3 used a whole 5-hour window and 27 points of the weekly quota, so stage 4 waited for the weekly reset (16 December, 10:38).
 
 Claude tokens for stage 1 (claude-sonnet-5-5, coordinator and verifier): input 124, cache write 234,838, cache read 6,363,299, output 67,987.
 Claude tokens for stage 2 (difference between cumulative `harness usage` runs): input 246, cache write 340,792, cache read 16,203,373, output 138,738.

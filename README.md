@@ -12,9 +12,9 @@ A three-seat factory in Band Desktop that builds the Exposure service stage by s
 |---|---|
 | `FACTORY.md` | The factory: seats, setup, design choices, what failed, time and spend, how bad work is caught. Start here. |
 | `mandates/` | One file per seat (`coordinator.md`, `builder.md`, `verifier.md`), each starting with its harness, model and effort. |
-| `room-1.json` ... `room-N.json` | The Band rooms that built each stage, downloaded unmodified. |
+| `room-1.json` ... `room-4.json` | The Band rooms that built each stage, downloaded unmodified. |
 | `usage.json` | Tokens used by the Claude seats, per model. |
-| `stage-1/` ... `stage-N/` | One complete, buildable service per finished stage, each with its own `Dockerfile` and `RUN.md`. |
+| `stage-1/` ... `stage-4/` | One complete, buildable service per stage, each with its own `Dockerfile` and `RUN.md`. |
 
 ## Stages reached
 
@@ -38,4 +38,5 @@ Services read the port from `PORT` and need no network at run time.
 
 ## Video and presentation
 
-- Video: https://youtu.be/qhIRV3Hg3Rg?si=rMKKH3CW5W5IYtXi
+- Video: https://youtu.be/qhIRV3Hg3Rg
+- Presentation: [Dark-Factory-Exposure.pdf](Dark-Factory-Exposure.pdf)
